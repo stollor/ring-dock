@@ -4,10 +4,12 @@
 mod autostart;
 mod cleanup;
 mod config;
+mod design;
 mod drop;
 mod environment;
 mod hit;
 mod icons;
+mod menu_ui;
 mod open;
 mod placement;
 mod render;
@@ -24,18 +26,17 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW,
-    IDC_HAND, IDC_SIZEALL, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNOACTIVATE,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MSG, SW_SHOWNOACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
@@ -48,6 +49,15 @@ const TIMER_TICK: usize = 1;
 const TIMER_FRAME: usize = 4;
 const FRAME_INTERVAL_MS: u32 = 66;
 const TIMER_ANIMATE: usize = 3;
+
+#[derive(Clone, Copy)]
+struct PanelMotion {
+    start: Instant,
+    alpha0: f32,
+    scale0: f32,
+    velocity: f32,
+    opening: bool,
+}
 const WM_RECREATE: u32 = WM_APP + 42;
 const WM_CLEANUP_DONE: u32 = WM_APP + 43;
 const WM_ENVIRONMENT_READY: u32 = WM_APP + 45;
@@ -74,7 +84,6 @@ struct App {
     environment: Option<environment::EnvironmentSnapshot>,
     environment_status: String,
     environment_refreshing: bool,
-    animation_origin: Instant,
     resources: crate::sys::ResourceUsage,
     resource_sampler: crate::sys::ResourceSampler,
     resources_paused: bool,
@@ -102,7 +111,10 @@ struct App {
     dock_drag: Option<placement::DockDrag>,
     hover: hit::Hit,
     panel_alpha: f32,
-    animation: Option<Instant>,
+    panel_scale: f32,
+    panel_velocity: f32,
+    panel_motion: Option<PanelMotion>,
+    motion_stamp: Option<Instant>,
     drop_hot: bool,
     drag_hover: Option<(usize, Instant)>,
     status: Option<(String, Instant)>,
@@ -110,34 +122,135 @@ struct App {
     cleanup_result: Arc<Mutex<Option<String>>>,
     memory_broker: Option<Arc<Mutex<TcpStream>>>,
     preview: bool,
+    /// `--bench-present`：只测量现有显示路径，测完退出。
+    bench: bool,
+    bench_samples: Vec<(u8, u64)>,
+    bench_opened: bool,
+    bench_done: bool,
 }
 
 impl App {
+    fn is_closing(&self) -> bool {
+        self.panel_motion.as_ref().is_some_and(|motion| !motion.opening)
+    }
+    fn start_motion(&mut self, opening: bool) {
+        self.panel_motion = Some(PanelMotion {
+            start: Instant::now(),
+            alpha0: self.panel_alpha,
+            scale0: self.panel_scale,
+            velocity: self.panel_velocity,
+            opening,
+        });
+        self.motion_stamp = None;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ANIMATE, 16, None);
+        }
+    }
+    fn finish_motion(&mut self, collapse: bool) {
+        self.panel_motion = None;
+        self.motion_stamp = None;
+        self.panel_velocity = 0.0;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_ANIMATE);
+        }
+        if collapse {
+            self.expanded = None;
+            self.scroll = 0.0;
+            self.edit_mode = false;
+            self.hover = hit::Hit::None;
+            self.drop_hot = false;
+            self.panel_alpha = 1.0;
+            self.panel_scale = 1.0;
+            self.sync_title();
+        } else {
+            self.panel_alpha = 1.0;
+            self.panel_scale = 1.0;
+        }
+    }
+    /// 入场：整块面板一次画完，再用 160 ms 淡入和弹簧缩放贴上去。
+    /// 出场更短，缩到 0.95，不回弹。改向时从当前透明度、缩放和速度继续。
+    fn tick_motion(&mut self) -> bool {
+        let Some(motion) = self.panel_motion else {
+            return false;
+        };
+        let now = Instant::now();
+        let dt = self
+            .motion_stamp
+            .and_then(|stamp| now.checked_duration_since(stamp))
+            .map(|delta| delta.as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(1.0 / 240.0, 0.05);
+        self.motion_stamp = Some(now);
+        let elapsed = motion.start.elapsed().as_secs_f32();
+        let before = self.panel_scale;
+        if motion.opening {
+            let fade = design::ease_out((elapsed / design::FADE_IN).min(1.0));
+            self.panel_alpha = motion.alpha0 + (1.0 - motion.alpha0) * fade;
+            let (scale, velocity) =
+                design::Spring::pop().sample(motion.scale0, motion.velocity, 1.0, elapsed);
+            self.panel_scale = scale;
+            self.panel_velocity = velocity;
+            if elapsed >= 0.28 && (scale - 1.0).abs() < 0.004 && velocity.abs() < 0.05 {
+                self.finish_motion(false);
+                return false;
+            }
+        } else {
+            let fade = design::ease_out((elapsed / design::FADE_OUT).min(1.0));
+            let scale_t = design::ease_out((elapsed / design::SCALE_OUT).min(1.0));
+            self.panel_alpha = motion.alpha0 * (1.0 - fade);
+            self.panel_scale = motion.scale0 + (design::CLOSE_SCALE - motion.scale0) * scale_t;
+            self.panel_velocity = (self.panel_scale - before) / dt;
+            if elapsed >= design::FADE_OUT && elapsed >= design::SCALE_OUT {
+                self.finish_motion(true);
+                return false;
+            }
+        }
+        true
+    }
     fn set_expanded(&mut self, qi: Option<usize>) {
         self.cancel_press();
         let next = qi.filter(|&i| i < self.cfg.quadrants.len());
         let switching_category =
             matches!((self.expanded, next), (Some(current), Some(next)) if current != next);
-        self.expanded = next;
-        self.scroll = 0.0;
-        self.edit_mode = false;
-        self.hover = hit::Hit::None;
-        self.drop_hot = false;
-        self.status = None;
-        self.panel_alpha = if self.expanded.is_some() && !switching_category {
-            0.20
-        } else {
-            1.0
-        };
-        self.animation = self
-            .expanded
-            .filter(|_| !switching_category)
-            .map(|_| Instant::now());
-        unsafe {
-            if self.animation.is_some() {
-                SetTimer(Some(self.hwnd), TIMER_ANIMATE, 16, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIMATE);
+        if switching_category {
+            self.expanded = next;
+            self.scroll = 0.0;
+            self.edit_mode = false;
+            self.hover = hit::Hit::None;
+            self.drop_hot = false;
+            self.status = None;
+            self.panel_alpha = 1.0;
+            self.panel_scale = 1.0;
+            self.panel_velocity = 0.0;
+            self.finish_motion(false);
+            self.sync_title();
+            self.redraw();
+            return;
+        }
+        match next {
+            Some(index) => {
+                let same = self.expanded == Some(index);
+                if same && !self.is_closing() && self.panel_motion.is_none() {
+                    return;
+                }
+                if self.expanded.is_none() {
+                    self.scroll = 0.0;
+                    self.edit_mode = false;
+                    self.hover = hit::Hit::None;
+                    self.drop_hot = false;
+                    self.status = None;
+                    self.panel_alpha = 0.0;
+                    self.panel_scale = design::POP_FROM_SCALE;
+                    self.panel_velocity = 0.0;
+                }
+                self.expanded = Some(index);
+                self.start_motion(true);
+            }
+            None => {
+                if self.expanded.is_none() || self.is_closing() {
+                    return;
+                }
+                self.start_motion(false);
             }
         }
         self.sync_title();
@@ -267,6 +380,7 @@ impl App {
             dragging_item: self.drag_item.is_some(),
             hover: self.hover,
             panel_alpha: self.panel_alpha,
+            panel_scale: self.panel_scale,
             drop_hot: self.drop_hot,
             status: self.status.as_ref().map(|s| s.0.as_str()),
             resources: self.resources,
@@ -279,10 +393,96 @@ impl App {
                     + crate::sys::local_second_phase().fract()
             },
             environment: self.environment.as_ref(),
-            animation_time: self.animation_origin.elapsed().as_secs_f32(),
         };
-        if let Err(e) = self.renderer.draw(&state, self.hwnd) {
+        let started = Instant::now();
+        let drawn = self.renderer.draw(&state, self.hwnd);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        if let Err(e) = drawn {
             eprintln!("[ring-dock] {e}");
+        }
+        if self.bench {
+            let phase = u8::from(self.expanded.is_some());
+            self.bench_samples.push((phase, elapsed_us));
+        }
+    }
+    fn bench_tick(&mut self) {
+        if self.bench_done {
+            return;
+        }
+        let collapsed = self.bench_samples.iter().filter(|(phase, _)| *phase == 0).count();
+        let expanded = self.bench_samples.iter().filter(|(phase, _)| *phase == 1).count();
+        if !self.bench_opened && collapsed >= 24 {
+            self.bench_opened = true;
+            if !self.cfg.quadrants.is_empty() {
+                self.expanded = Some(0);
+                self.scroll = 0.0;
+                self.panel_alpha = 1.0;
+                self.panel_scale = 1.0;
+                self.panel_velocity = 0.0;
+                self.panel_motion = None;
+                self.motion_stamp = None;
+                self.hover = hit::Hit::None;
+                self.sync_title();
+                self.redraw();
+            }
+        }
+        let expanded = if self.bench_opened && !self.cfg.quadrants.is_empty() {
+            self.bench_samples.iter().filter(|(phase, _)| *phase == 1).count()
+        } else {
+            expanded
+        };
+        let ready = if self.cfg.quadrants.is_empty() {
+            collapsed >= 24
+        } else {
+            expanded >= 48
+        };
+        if self.bench_opened && ready {
+            self.finish_bench();
+        }
+    }
+    fn finish_bench(&mut self) {
+        if self.bench_done {
+            return;
+        }
+        self.bench_done = true;
+        let mut collapsed = Vec::new();
+        let mut expanded = Vec::new();
+        for (phase, us) in &self.bench_samples {
+            if *phase == 0 {
+                collapsed.push(*us);
+            } else {
+                expanded.push(*us);
+            }
+        }
+        let expand_us = expanded.first().copied().unwrap_or(0);
+        let steady = if expanded.len() > 1 {
+            expanded[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let first_items = self.cfg.quadrants.first().map(|q| q.items.len()).unwrap_or(0);
+        let report = serde_json::json!({
+            "renderer": "direct2d-layered",
+            "clock_format": self.cfg.clock_format,
+            "categories": self.cfg.quadrants.len(),
+            "first_category_items": first_items,
+            "first_frame_us": collapsed.first().copied().unwrap_or(0),
+            "collapsed_steady": summarize_us(if collapsed.len() > 1 { &collapsed[1..] } else { &[] }),
+            "expand_us": expand_us,
+            "expanded_steady": summarize_us(&steady),
+            "private_working_set_bytes": private_working_set_bytes(),
+            "samples": self.bench_samples.len(),
+        });
+        let path = std::env::var("RING_DOCK_BENCH_OUT")
+            .unwrap_or_else(|_| "direct2d-bench.json".to_string());
+        if let Err(error) = std::fs::write(&path, report.to_string()) {
+            eprintln!("[ring-dock] 基准结果写入失败：{error}");
+        }
+        println!("{report}");
+        self.tray.remove();
+        self.quitting = true;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
         }
     }
     /// The ring is embedded beneath ordinary windows, so pause expensive updates when
@@ -701,7 +901,13 @@ impl App {
             }
             // 弧段：展开 / 收起 / 切换（切换行为走设置）
             hit::Hit::Quadrant(qi) => match self.expanded {
-                Some(cur) if cur == qi => self.set_expanded(None), // 再点同一象限 = 收起
+                Some(cur) if cur == qi => {
+                    if self.is_closing() {
+                        self.set_expanded(Some(qi));
+                    } else {
+                        self.set_expanded(None);
+                    }
+                }
                 Some(_) if self.cfg.switch_panel_on_click => self.set_expanded(Some(qi)), // 直接切换
                 Some(_) => self.set_expanded(None), // 先收起（再点才展开）
                 None => self.set_expanded(Some(qi)),
@@ -768,63 +974,39 @@ impl App {
     }
 
     fn popup_menu(&self) {
-        unsafe {
-            let menu: HMENU = match CreatePopupMenu() {
-                Ok(m) => m,
-                Err(_) => return,
-            };
-            let t0 = crate::sys::wide("设置…");
-            let t1 = crate::sys::wide("重新加载配置");
-            let t2 = crate::sys::wide("打开配置文件");
-            let t3 = crate::sys::wide("退出");
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(t0.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, PCWSTR(t1.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_OPENCFG, PCWSTR(t2.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(t3.as_ptr()));
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            // A desktop-attached child cannot reliably activate a popup menu.
-            let owner = CreateWindowExW(
-                windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW,
-                PCWSTR(crate::sys::wide("STATIC").as_ptr()),
-                PCWSTR::null(),
-                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
-                p.x,
-                p.y,
-                1,
-                1,
-                None,
-                None,
-                Some(deskpin::module_handle()),
-                None,
-            )
-            .unwrap_or(self.hwnd);
-            if owner != self.hwnd {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    owner,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(owner);
-            }
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                p.x,
-                p.y,
-                None::<i32>,
-                owner,
-                None::<*const RECT>,
-            );
-            let _ = DestroyMenu(menu);
-            if owner != self.hwnd {
-                let _ = DestroyWindow(owner);
-            }
-            // Open windows only after the menu releases capture and activation.
-            if command.0 != 0 {
+        let command = menu_ui::show(vec![
+            menu_ui::Entry {
+                id: MENU_SETTINGS as u32,
+                label: "设置".into(),
+                enabled: true,
+            },
+            menu_ui::Entry {
+                id: MENU_RELOAD as u32,
+                label: "重新加载配置".into(),
+                enabled: true,
+            },
+            menu_ui::Entry {
+                id: MENU_OPENCFG as u32,
+                label: "打开配置文件".into(),
+                enabled: true,
+            },
+            menu_ui::Entry {
+                id: 0,
+                label: String::new(),
+                enabled: false,
+            },
+            menu_ui::Entry {
+                id: MENU_QUIT as u32,
+                label: "退出".into(),
+                enabled: true,
+            },
+        ]);
+        if command != 0 {
+            unsafe {
                 let _ = PostMessageW(
                     Some(self.hwnd),
                     WM_COMMAND,
-                    WPARAM(command.0 as usize),
+                    WPARAM(command as usize),
                     LPARAM(0),
                 );
             }
@@ -841,65 +1023,32 @@ impl App {
         {
             return;
         }
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let title = crate::sys::wide("移到其他分类");
-            let _ = AppendMenuW(menu, MF_GRAYED, 1, PCWSTR(title.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let mut labels = Vec::new();
-            for (i, quadrant) in self.cfg.quadrants.iter().enumerate() {
-                if i == from {
-                    continue;
-                }
-                let text = crate::sys::wide(&quadrant.label);
-                let _ = AppendMenuW(menu, MF_STRING, 4000 + i, PCWSTR(text.as_ptr()));
-                labels.push(text);
+        let mut entries = vec![
+            menu_ui::Entry {
+                id: 0,
+                label: "移到其他分类".into(),
+                enabled: false,
+            },
+            menu_ui::Entry {
+                id: 0,
+                label: String::new(),
+                enabled: false,
+            },
+        ];
+        for (i, quadrant) in self.cfg.quadrants.iter().enumerate() {
+            if i == from {
+                continue;
             }
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            let owner = CreateWindowExW(
-                windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW,
-                PCWSTR(crate::sys::wide("STATIC").as_ptr()),
-                PCWSTR::null(),
-                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
-                p.x,
-                p.y,
-                1,
-                1,
-                None,
-                None,
-                Some(deskpin::module_handle()),
-                None,
-            )
-            .unwrap_or(self.hwnd);
-            if owner != self.hwnd {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    owner,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(owner);
-            }
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                p.x,
-                p.y,
-                None::<i32>,
-                owner,
-                None::<*const RECT>,
-            );
-            let _ = DestroyMenu(menu);
-            if owner != self.hwnd {
-                let _ = DestroyWindow(owner);
-            }
-            drop(labels);
-            let dest = command.0 as usize;
-            if (4000..4008).contains(&dest) && self.cfg.move_item_across(from, index, dest - 4000) {
-                self.save_items();
-                self.refresh_panel();
-            }
+            entries.push(menu_ui::Entry {
+                id: 4000 + i as u32,
+                label: quadrant.label.clone(),
+                enabled: true,
+            });
+        }
+        let dest = menu_ui::show(entries) as usize;
+        if (4000..4008).contains(&dest) && self.cfg.move_item_across(from, index, dest - 4000) {
+            self.save_items();
+            self.refresh_panel();
         }
     }
 
@@ -1048,8 +1197,11 @@ impl App {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 self.cancel_press();
-                self.animation = None;
+                self.panel_motion = None;
+                self.motion_stamp = None;
                 self.panel_alpha = 1.0;
+                self.panel_scale = 1.0;
+                self.panel_velocity = 0.0;
                 self.register_drop();
                 self.sync_title();
                 self.tray.readd(hwnd);
@@ -1189,6 +1341,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER => {
             if !ptr.is_null() && w.0 == TIMER_FRAME {
                 let app = &mut *ptr;
+                if app.bench {
+                    if !app.bench_done {
+                        app.redraw();
+                        app.bench_tick();
+                    }
+                    return LRESULT(0);
+                }
                 if app.resource_region_visible() {
                     app.redraw();
                 }
@@ -1196,15 +1355,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             if !ptr.is_null() && w.0 == TIMER_ANIMATE {
                 let app = &mut *ptr;
-                if let Some(start) = app.animation {
-                    let t = (start.elapsed().as_secs_f32() / 0.16).min(1.0);
-                    app.panel_alpha = 1.0 - (1.0 - t).powi(3);
-                    if t >= 1.0 {
-                        app.animation = None;
-                        let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
-                    }
-                    app.redraw();
-                }
+                let _ = app.tick_motion();
+                app.redraw();
                 return LRESULT(0);
             }
             if !ptr.is_null() && w.0 == TIMER_HOLD {
@@ -1400,6 +1552,42 @@ fn post_environment_result(hwnd: HWND, result: Result<environment::EnvironmentSn
 }
 
 /// 逐像素 alpha 窗口；生产模式挂桌面，显式预览模式才置顶用于隔离测试。
+fn summarize_us(values: &[u64]) -> serde_json::Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let pick = |p: f64| -> u64 {
+        if sorted.is_empty() {
+            0
+        } else {
+            sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+        }
+    };
+    serde_json::json!({
+        "count": sorted.len(),
+        "min_us": sorted.first().copied().unwrap_or(0),
+        "median_us": pick(0.50),
+        "p95_us": pick(0.95),
+        "max_us": sorted.last().copied().unwrap_or(0),
+    })
+}
+
+fn private_working_set_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::QueryWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut buffer = vec![0usize; 1024 * 1024];
+    let bytes = (buffer.len() * std::mem::size_of::<usize>()) as u32;
+    if unsafe { QueryWorkingSet(GetCurrentProcess(), buffer.as_mut_ptr().cast(), bytes) }.is_err()
+    {
+        return 0;
+    }
+    let pages = buffer[0];
+    if pages == 0 || pages + 1 > buffer.len() {
+        return 0;
+    }
+    let private_pages = buffer[1..=pages].iter().filter(|entry| *entry & 256 == 0).count();
+    private_pages as u64 * 4096
+}
+
 fn create_visual_window(preview: bool) -> Result<HWND, String> {
     let class_visual = crate::sys::wide(CLASS_VISUAL);
     let title_v = crate::sys::wide("ring-dock");
@@ -1478,7 +1666,8 @@ fn main() {
             eprintln!("[ring-dock] 快捷方式真实目标写回失败：{error}");
         }
     }
-    let preview = std::env::args().any(|arg| arg == "--preview");
+    let bench = std::env::args().any(|arg| arg == "--bench-present");
+    let preview = std::env::args().any(|arg| arg == "--preview") || bench;
     if !preview {
         if let Err(error) = crate::autostart::apply(cfg.auto_start) {
             eprintln!("[ring-dock] 开机启动设置失败：{error}");
@@ -1532,7 +1721,6 @@ fn main() {
             environment: None,
             environment_status: "正在尝试读取系统位置".into(),
             environment_refreshing: false,
-            animation_origin: Instant::now(),
             resources: crate::sys::ResourceUsage::default(),
             resource_sampler: crate::sys::ResourceSampler::default(),
             resources_paused: false,
@@ -1549,14 +1737,21 @@ fn main() {
             msg_taskbar: tray::taskbar_created_msg(),
             hover: hit::Hit::None,
             panel_alpha: 1.0,
-            animation: None,
+            panel_scale: 1.0,
+            panel_velocity: 0.0,
+            panel_motion: None,
+            motion_stamp: None,
             drop_hot: false,
             drag_hover: None,
-            status: startup_status,
+            status: if bench { None } else { startup_status },
             cleanup_running: false,
             cleanup_result: Arc::new(Mutex::new(None)),
             memory_broker,
             preview,
+            bench,
+            bench_samples: Vec::new(),
+            bench_opened: false,
+            bench_done: false,
         });
         app_box.geom.n = app_box.cfg.quadrant_count;
         app_box.restore_position();
@@ -1581,13 +1776,22 @@ fn main() {
         (*app_ptr).ensure_embedded();
         (*app_ptr).sync_title();
         (*app_ptr).redraw();
+        let icons: Vec<String> = (*app_ptr)
+            .cfg
+            .quadrants
+            .iter()
+            .flat_map(|quadrant| quadrant.items.iter().map(|item| item.icon_source().to_string()))
+            .collect();
+        (*app_ptr).renderer.warm_icons(&icons);
 
         // Display without stealing focus. Alpha zero passes through to the desktop.
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        SetTimer(Some(hwnd), TIMER_TICK, 500, None);
         SetTimer(Some(hwnd), TIMER_FRAME, FRAME_INTERVAL_MS, None);
-        (*app_ptr).start_initial_environment_lookup();
+        if !(*app_ptr).bench {
+            SetTimer(Some(hwnd), TIMER_TICK, 500, None);
+            (*app_ptr).start_initial_environment_lookup();
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

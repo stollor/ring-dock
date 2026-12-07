@@ -1,6 +1,7 @@
 //! Hit testing shares the renderer's layout and viewport, never GDI window regions.
 use crate::{
     config::Config,
+    design,
     render::{layout_panel, RingGeom, ARC_GAP_DEG},
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,20 +33,20 @@ pub fn hit_test(
     if let Some((qi, q)) = expanded.and_then(|i| cfg.quadrants.get(i).map(|q| (i, q))) {
         let l = layout_panel(cfg, q.items.len(), g, sw, sh, qi);
         if l.contains(x, y) {
-            if y >= l.y + 13.0 && y <= l.y + 42.0 {
-                if x >= l.x + l.w - 39.0 && x <= l.x + l.w - 12.0 {
-                    return Hit::PanelClose;
-                }
-                if x >= l.x + l.w - 98.0 && x <= l.x + l.w - 44.0 {
-                    return Hit::PanelEdit;
-                }
+            let (cx, cy, cw, ch) = design::close_box(l.w);
+            let (ex, ey, ew, eh) = design::edit_box(l.w);
+            if x >= l.x + cx && x <= l.x + cx + cw && y >= l.y + cy && y <= l.y + cy + ch {
+                return Hit::PanelClose;
+            }
+            if x >= l.x + ex && x <= l.x + ex + ew && y >= l.y + ey && y <= l.y + ey + eh {
+                return Hit::PanelEdit;
             }
             let (vx, vy, vw, vh) = l.viewport();
             if x >= vx && x <= vx + vw && y >= vy && y <= vy + vh {
                 if edit {
                     for i in 0..q.items.len() {
                         let (ix, iy, iw, _) = l.item_cell(cfg, i, scroll);
-                        if (x - (ix + iw - 6.0)).hypot(y - (iy + 7.0)) <= 9.0 {
+                        if (x - (ix + iw - 6.0)).hypot(y - (iy + 7.0)) <= design::DELETE_HIT {
                             return Hit::ItemDelete { qi, index: i };
                         }
                     }

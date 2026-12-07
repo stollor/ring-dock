@@ -1,6 +1,7 @@
 //! 配置（config.json）：象限数 / 透明度 / 时钟格式 / 各象限收纳条目
 //! 首次运行自动生成默认配置；右键圆环空白处 →「重新加载配置」生效。
 //! 右键面板里的图标弹出该目标在资源管理器中的外壳菜单。
+use crate::design;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -17,6 +18,20 @@ pub struct Item {
     /// 快捷方式的工作目录。为空时由系统决定，不写入配置。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workdir: String,
+    /// 自定义图标文件（.ico/.png）。为空时使用目标的 Windows 原图标。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+}
+
+impl Item {
+    /// 面板里实际取图标的来源：显式指定优先，否则回落到运行目标。
+    pub fn icon_source(&self) -> &str {
+        if self.icon.trim().is_empty() {
+            &self.target
+        } else {
+            &self.icon
+        }
+    }
 }
 
 /// 一个象限：label = 类型名（显示用），kind = 类型图标，items = 收纳内容
@@ -135,9 +150,9 @@ impl Default for Config {
             icon_size: 48.0,
             icon_style: IconStyle::default(),
             category_display_mode: CategoryDisplayMode::Icon,
-            item_gap: 12.0,
-            row_gap: 16.0,
-            panel_padding: 16.0,
+            item_gap: design::GAP_S,
+            row_gap: design::GAP_S,
+            panel_padding: design::GAP_L,
             max_columns: 5,
             max_height_ratio: 0.72,
             switch_panel_on_click: true,
@@ -356,9 +371,9 @@ impl Config {
         self.quadrant_count = self.quadrant_count.clamp(2, 8);
         self.opacity = finite_clamp(self.opacity, 0.85, 0.15, 1.0);
         self.icon_size = finite_clamp(self.icon_size, 48.0, 28.0, 96.0);
-        self.item_gap = finite_clamp(self.item_gap, 12.0, 0.0, 64.0);
-        self.row_gap = finite_clamp(self.row_gap, 16.0, 0.0, 64.0);
-        self.panel_padding = finite_clamp(self.panel_padding, 16.0, 8.0, 64.0);
+        self.item_gap = finite_clamp(self.item_gap, design::GAP_S, 0.0, 64.0);
+        self.row_gap = finite_clamp(self.row_gap, design::GAP_S, 0.0, 64.0);
+        self.panel_padding = finite_clamp(self.panel_padding, design::GAP_L, 8.0, 64.0);
         self.max_columns = self.max_columns.clamp(1, 8);
         self.max_height_ratio = finite_clamp(self.max_height_ratio, 0.72, 0.3, 0.95);
         if self.quadrants.is_empty() {
@@ -575,6 +590,31 @@ mod tests {
         assert_eq!(cfg.quadrants[0].category_icon, r"C:\icons\notes.ico");
         assert_eq!(cfg.quadrants[4].items[0].name, "留下");
         assert_eq!(cfg.quadrants[0].items.len(), original);
+    }
+
+    #[test]
+    fn item_icon_overrides_target_and_survives_roundtrip() {
+        let mut item = Item {
+            name: "mimo".into(),
+            kind: "program".into(),
+            target: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(item.icon_source(), item.target);
+
+        item.icon = r"E:\tools\ring-dock\assets\item-icons\mimo.png".into();
+        assert_eq!(item.icon_source(), item.icon);
+
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("\"icon\""));
+        let parsed: Item = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.icon, item.icon);
+
+        // 未指定图标的条目不应写出空字段；旧配置缺少该字段仍可读取。
+        let plain = Item::default();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("\"icon\""));
+        let legacy = r#"{"name":"mimo","kind":"program","target":"pwsh.exe"}"#;
+        assert!(serde_json::from_str::<Item>(legacy).unwrap().icon.is_empty());
     }
 
     #[test]

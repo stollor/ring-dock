@@ -1,5 +1,8 @@
 # 构建产物
 /target
+/tools/gpui-preview/target
+/direct2d-bench.json
+/gpui-bench.json
 
 # 运行时生成
 config.json

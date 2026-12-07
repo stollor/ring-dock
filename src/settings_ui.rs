@@ -23,12 +23,12 @@ pub const WM_REQUEST_ENVIRONMENT: u32 = WM_APP + 44;
 static TITLE_FONT: AtomicIsize = AtomicIsize::new(0);
 static UI_FONT: AtomicIsize = AtomicIsize::new(0);
 static BG_BRUSH: AtomicIsize = AtomicIsize::new(0);
-static GLASS: AtomicBool = AtomicBool::new(false);
-static GLASS_BMP: AtomicIsize = AtomicIsize::new(0);
-const BACKGROUND: COLORREF = COLORREF(0x001c130e);
-const FOREGROUND: COLORREF = COLORREF(0x00fff7f0);
-const GLASS_RIM: COLORREF = COLORREF(0x00e2d0bc);
-const GLASS_SPEC: COLORREF = COLORREF(0x00fff6ea);
+const BACKGROUND: COLORREF = COLORREF(0x00F7F5F5);
+const CARD: COLORREF = COLORREF(0x00FFFFFF);
+const CARD_LINE: COLORREF = COLORREF(0x00E4E4E6);
+const FOREGROUND: COLORREF = COLORREF(0x00171311);
+const SECONDARY: COLORREF = COLORREF(0x00625F5E);
+const FIELD_LINE: COLORREF = COLORREF(0x00D0D0D4);
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(
@@ -37,7 +37,6 @@ extern "system" {
         value: *const std::ffi::c_void,
         size: u32,
     ) -> i32;
-    fn DwmFlush() -> i32;
 }
 const CLASS_NAME: &str = "RingDockSettings";
 
@@ -50,7 +49,7 @@ const ID_MODE_SEG: i32 = 1510;
 const ID_COUNT_SEG: i32 = 1520;
 const LABEL_X: i32 = 28;
 const CONTROL_X: i32 = 156;
-const ROW_STEP: i32 = 34;
+const ROW_STEP: i32 = 40;
 const CLIENT_W: i32 = 640;
 const ID_CATEGORY_ICON_BASE: i32 = 1100;
 const ID_CATEGORY_NAME_BASE: i32 = 1200;
@@ -122,7 +121,7 @@ pub fn open_settings(
         let wy = y + ((ah - hh) / 2).max(0);
 
         let cls = wide(CLASS_NAME);
-        let title = wide("ring-dock 设置");
+        let title = wide("设置");
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             PCWSTR(cls.as_ptr()),
@@ -144,7 +143,7 @@ pub fn open_settings(
                 return;
             }
         };
-        let dark: i32 = 1;
+        let dark: i32 = 0;
         DwmSetWindowAttribute(hwnd.0, 20, &dark as *const _ as *const std::ffi::c_void, 4);
         enable_liquid_glass(hwnd);
         create_controls(
@@ -179,14 +178,14 @@ unsafe fn register_class_once() {
     }
     BG_BRUSH.store(CreateSolidBrush(BACKGROUND).0 as isize, Ordering::SeqCst);
     FIELD_BRUSH.store(CreateSolidBrush(FIELD).0 as isize, Ordering::SeqCst);
-    let face = wide("Noto Sans SC");
+    let face = wide("Segoe UI Variable Text");
     UI_FONT.store(
         CreateFontW(
-            -17,
+            -15,
             0,
             0,
             0,
-            400,
+            500,
             0,
             0,
             0,
@@ -202,7 +201,7 @@ unsafe fn register_class_once() {
     );
     TITLE_FONT.store(
         CreateFontW(
-            -24,
+            -20,
             0,
             0,
             0,
@@ -233,228 +232,25 @@ unsafe fn register_class_once() {
     let _ = RegisterClassW(&wc);
 }
 
-const ACCENT: COLORREF = COLORREF(0x0062B08F);
-const ACCENT_INK: COLORREF = COLORREF(0x00140f0c);
-const PILL: COLORREF = COLORREF(0x00403024);
-const FIELD: COLORREF = COLORREF(0x001e140e);
+const ACCENT: COLORREF = COLORREF(0x00FF840A);
+const ACCENT_PRESSED: COLORREF = COLORREF(0x00D67008);
+const ACCENT_INK: COLORREF = COLORREF(0x00FFFFFF);
+const PILL: COLORREF = COLORREF(0x00EDE8E8);
+const FIELD: COLORREF = COLORREF(0x00F7F5F5);
+const SELECT: COLORREF = COLORREF(0x00FFE8D6);
 
 unsafe fn enable_liquid_glass(hwnd: HWND) {
     let round: i32 = 2;
-    let border: u32 = 0x00e8d6ba;
+    let border: u32 = 0x00E4E4E6;
     let _ = DwmSetWindowAttribute(hwnd.0, 33, &round as *const _ as *const _, 4);
     let _ = DwmSetWindowAttribute(hwnd.0, 34, &border as *const _ as *const _, 4);
-    capture_glass(hwnd);
 }
 
-fn glass_on() -> bool {
-    GLASS.load(Ordering::SeqCst)
-}
 
-fn box_pass(src: &[u8], dst: &mut [u8], w: i32, h: i32, radius: i32, horizontal: bool) {
-    let r = radius.max(1);
-    let span = (r * 2 + 1) as u32;
-    if horizontal {
-        for y in 0..h {
-            let mut sum = [0u32; 3];
-            let row = (y * w) as isize;
-            for k in -r..=r {
-                let x = k.clamp(0, w - 1) as isize;
-                let i = ((row + x) * 4) as usize;
-                sum[0] += src[i] as u32;
-                sum[1] += src[i + 1] as u32;
-                sum[2] += src[i + 2] as u32;
-            }
-            for x in 0..w {
-                let o = ((row + x as isize) * 4) as usize;
-                dst[o] = (sum[0] / span) as u8;
-                dst[o + 1] = (sum[1] / span) as u8;
-                dst[o + 2] = (sum[2] / span) as u8;
-                dst[o + 3] = 255;
-                let remove = (x - r).clamp(0, w - 1) as isize;
-                let add = (x + r + 1).clamp(0, w - 1) as isize;
-                let ri = ((row + remove) * 4) as usize;
-                let ai = ((row + add) * 4) as usize;
-                sum[0] = sum[0] + src[ai] as u32 - src[ri] as u32;
-                sum[1] = sum[1] + src[ai + 1] as u32 - src[ri + 1] as u32;
-                sum[2] = sum[2] + src[ai + 2] as u32 - src[ri + 2] as u32;
-            }
-        }
-    } else {
-        for x in 0..w {
-            let mut sum = [0u32; 3];
-            for k in -r..=r {
-                let y = k.clamp(0, h - 1);
-                let i = ((y * w + x) * 4) as usize;
-                sum[0] += src[i] as u32;
-                sum[1] += src[i + 1] as u32;
-                sum[2] += src[i + 2] as u32;
-            }
-            for y in 0..h {
-                let o = ((y * w + x) * 4) as usize;
-                dst[o] = (sum[0] / span) as u8;
-                dst[o + 1] = (sum[1] / span) as u8;
-                dst[o + 2] = (sum[2] / span) as u8;
-                dst[o + 3] = 255;
-                let remove = (y - r).clamp(0, h - 1);
-                let add = (y + r + 1).clamp(0, h - 1);
-                let ri = ((remove * w + x) * 4) as usize;
-                let ai = ((add * w + x) * 4) as usize;
-                sum[0] = sum[0] + src[ai] as u32 - src[ri] as u32;
-                sum[1] = sum[1] + src[ai + 1] as u32 - src[ri + 1] as u32;
-                sum[2] = sum[2] + src[ai + 2] as u32 - src[ri + 2] as u32;
-            }
-        }
-    }
-}
-
-fn frost_pixels(pixels: &mut [u8], w: i32, h: i32) {
-    if w <= 1 || h <= 1 {
-        return;
-    }
-    let n = (w as usize) * (h as usize) * 4;
-    if pixels.len() < n {
-        return;
-    }
-    let mut tmp = vec![0u8; n];
-    for _ in 0..2 {
-        box_pass(pixels, &mut tmp, w, h, 16, true);
-        box_pass(&tmp, pixels, w, h, 16, false);
-    }
-    for y in 0..h {
-        let lift = if y < 36 {
-            ((36 - y) * 48 / 36) as i16
-        } else {
-            0
-        };
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            for (channel, ink) in [(0usize, 30u16), (1, 22u16), (2, 16u16)] {
-                let mixed = pixels[i + channel] as u16 * 36 / 100 + ink * 64 / 100;
-                pixels[i + channel] = (mixed as i16 + lift).clamp(0, 255) as u8;
-            }
-            pixels[i + 3] = 255;
-        }
-    }
-}
-
-unsafe fn capture_glass(hwnd: HWND) {
-    let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
-    let w = client.right;
-    let h = client.bottom;
-    if w < 8 || h < 8 {
-        return;
-    }
-    let mut origin = POINT { x: 0, y: 0 };
-    let _ = ClientToScreen(hwnd, &mut origin);
-    let screen = GetDC(None);
-    let mem = CreateCompatibleDC(Some(screen));
-    let bmp = CreateCompatibleBitmap(screen, w, h);
-    if bmp.0.is_null() {
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        return;
-    }
-    let raw = bmp.0 as isize;
-    let old = SelectObject(mem, bmp.into());
-    let _ = BitBlt(mem, 0, 0, w, h, Some(screen), origin.x, origin.y, SRCCOPY);
-    SelectObject(mem, old);
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        bmiColors: [RGBQUAD::default()],
-    };
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-    if GetDIBits(
-        mem,
-        HBITMAP(raw as *mut _),
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut info,
-        DIB_RGB_COLORS,
-    ) > 0
-    {
-        frost_pixels(&mut pixels, w, h);
-        let _ = SetDIBits(
-            Some(mem),
-            HBITMAP(raw as *mut _),
-            0,
-            h as u32,
-            pixels.as_ptr() as *const _,
-            &info,
-            DIB_RGB_COLORS,
-        );
-    }
-    let _ = DeleteDC(mem);
-    ReleaseDC(None, screen);
-    let previous = GLASS_BMP.swap(raw, Ordering::SeqCst);
-    if previous != 0 {
-        let _ = DeleteObject(HGDIOBJ(previous as *mut _));
-    }
-    GLASS.store(true, Ordering::SeqCst);
-}
-
-unsafe fn refresh_glass(hwnd: HWND) {
-    let hidden: i32 = 1;
-    let _ = DwmSetWindowAttribute(hwnd.0, 13, &hidden as *const _ as *const _, 4);
-    let _ = DwmFlush();
-    capture_glass(hwnd);
-    let shown: i32 = 0;
-    let _ = DwmSetWindowAttribute(hwnd.0, 13, &shown as *const _ as *const _, 4);
+unsafe fn refresh_window(hwnd: HWND) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-unsafe fn blit_glass(dc: HDC, hwnd: HWND, width: i32, height: i32) {
-    let bmp = GLASS_BMP.load(Ordering::SeqCst);
-    if bmp == 0 {
-        let brush = CreateSolidBrush(BACKGROUND);
-        FillRect(
-            dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-            brush,
-        );
-        let _ = DeleteObject(brush.into());
-        return;
-    }
-    let parent = GetParent(hwnd).unwrap_or_default();
-    let mut origin = POINT { x: 0, y: 0 };
-    let _ = ClientToScreen(hwnd, &mut origin);
-    let mut parent_origin = POINT { x: 0, y: 0 };
-    if parent.0.is_null() {
-        let _ = ClientToScreen(hwnd, &mut parent_origin);
-        origin = parent_origin;
-    } else {
-        let _ = ClientToScreen(parent, &mut parent_origin);
-    }
-    let mem = CreateCompatibleDC(Some(dc));
-    let old = SelectObject(mem, HGDIOBJ(bmp as *mut _));
-    let _ = BitBlt(
-        dc,
-        0,
-        0,
-        width,
-        height,
-        Some(mem),
-        origin.x - parent_origin.x,
-        origin.y - parent_origin.y,
-        SRCCOPY,
-    );
-    SelectObject(mem, old);
-    let _ = DeleteDC(mem);
-}
 static FIELD_BRUSH: AtomicIsize = AtomicIsize::new(0);
 static COMBO_PROC: AtomicIsize = AtomicIsize::new(0);
 static LIST_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -486,10 +282,10 @@ fn place_segments(
             "BUTTON",
             label,
             style,
-            x + index as i32 * (width + 6),
+            x + index as i32 * (width + 4),
             y,
             width,
-            30,
+            32,
             id_base + index as i32,
         );
         unsafe { set_on(button, index == selected) };
@@ -595,7 +391,7 @@ unsafe fn paint_combo_face(hwnd: HWND) {
     let brush = CreateSolidBrush(FIELD);
     FillRect(dc, &rect, brush);
     let _ = DeleteObject(brush.into());
-    glass_rim(dc, rect, 10, false, false);
+    stroke_round(dc, rect, FIELD_LINE, rect.bottom - rect.top);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, FOREGROUND);
     let font = SendMessageW(hwnd, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0;
@@ -630,7 +426,7 @@ unsafe fn paint_combo_face(hwnd: HWND) {
             );
         }
     }
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00b5a79a));
+    let pen = CreatePen(PS_SOLID, 1, SECONDARY);
     let old_pen = SelectObject(dc, pen.into());
     let cx = rect.right - 14;
     let cy = (rect.top + rect.bottom) / 2;
@@ -740,7 +536,7 @@ unsafe fn create_controls(
         let _ = SendMessageW(
             c,
             WM_SETFONT,
-            Some(WPARAM(if text == "偏好设置" {
+            Some(WPARAM(if text == "设置" {
                 TITLE_FONT.load(Ordering::SeqCst) as usize
             } else {
                 font.0 as usize
@@ -751,8 +547,8 @@ unsafe fn create_controls(
     };
 
     let base = WS_CHILD.0 | WS_VISIBLE.0;
-    make("STATIC", "偏好设置", base, LABEL_X, 18, 400, 32, 0);
-    make("BUTTON", "×", base, CLIENT_W - 48, 16, 32, 28, ID_CLOSE);
+    make("STATIC", "设置", base, LABEL_X, 14, 400, 32, 0);
+    make("BUTTON", "×", base, CLIENT_W - 44, 12, 32, 32, ID_CLOSE);
     let mut y = 62;
     for (label, id, on) in [
         ("直接切换", ID_SWITCH, switch_on_click),
@@ -760,7 +556,7 @@ unsafe fn create_controls(
         ("登录时启动", ID_AUTOSTART, auto_start),
     ] {
         make("STATIC", label, base, LABEL_X, y + 2, 120, 24, 0);
-        let toggle = make("BUTTON", "", base, CONTROL_X, y, 48, 26, id);
+        let toggle = make("BUTTON", "", base, CONTROL_X, y, 44, 26, id);
         set_on(toggle, on);
         y += 40;
     }
@@ -830,7 +626,7 @@ unsafe fn create_controls(
             LABEL_X,
             y,
             140,
-            28,
+            32,
             Some(parent),
             Some(HMENU((ID_CATEGORY_NAME_BASE + index) as isize as *mut _)),
             Some(deskpin::module_handle()),
@@ -902,7 +698,7 @@ unsafe fn create_controls(
             504,
             y,
             108,
-            28,
+            32,
             ID_CATEGORY_FILE_BASE + index,
         );
     }
@@ -924,7 +720,7 @@ unsafe fn create_controls(
         CONTROL_X,
         weather_y,
         132,
-        30,
+        32,
         ID_REQUEST_ENVIRONMENT,
     );
     make(
@@ -932,7 +728,7 @@ unsafe fn create_controls(
         "使用系统定位，坐标发送至 Open-Meteo",
         base,
         LABEL_X,
-        weather_y + 36,
+        weather_y + 40,
         CLIENT_W - LABEL_X * 2,
         22,
         ID_WEATHER_NOTE,
@@ -945,10 +741,10 @@ unsafe fn create_controls(
         save_x,
         button_y,
         112,
-        34,
+        40,
         ID_SAVE,
     );
-    make("BUTTON", "取消", base, save_x - 96, button_y, 88, 34, ID_CANCEL);
+    make("BUTTON", "取消", base, save_x - 96, button_y, 88, 40, ID_CANCEL);
     make(
         "BUTTON",
         "打开配置文件…",
@@ -956,7 +752,7 @@ unsafe fn create_controls(
         LABEL_X,
         button_y,
         168,
-        34,
+        40,
         ID_OPENCFG,
     );
 }
@@ -1086,7 +882,7 @@ fn category_layout(count: i32) -> (i32, i32, i32) {
     let count = count.clamp(2, CATEGORY_SLOTS);
     let weather = category_rows_y() + count * ROW_STEP + 16;
     let buttons = weather + 72;
-    let height = buttons + 54;
+    let height = buttons + 72;
     (weather, buttons, height)
 }
 
@@ -1125,19 +921,19 @@ unsafe fn sync_category_rows(hwnd: HWND) {
     }
     let (weather, buttons, height) = category_layout(count);
     move_control(hwnd, ID_WEATHER_LABEL, LABEL_X, weather + 4, 120, 24);
-    move_control(hwnd, ID_REQUEST_ENVIRONMENT, CONTROL_X, weather, 132, 30);
+    move_control(hwnd, ID_REQUEST_ENVIRONMENT, CONTROL_X, weather, 132, 32);
     move_control(
         hwnd,
         ID_WEATHER_NOTE,
         LABEL_X,
-        weather + 36,
+        weather + 40,
         CLIENT_W - LABEL_X * 2,
         22,
     );
     let save_x = CLIENT_W - 28 - 112;
-    move_control(hwnd, ID_OPENCFG, LABEL_X, buttons, 168, 34);
-    move_control(hwnd, ID_CANCEL, save_x - 96, buttons, 88, 34);
-    move_control(hwnd, ID_SAVE, save_x, buttons, 112, 34);
+    move_control(hwnd, ID_OPENCFG, LABEL_X, buttons, 168, 40);
+    move_control(hwnd, ID_CANCEL, save_x - 96, buttons, 88, 40);
+    move_control(hwnd, ID_SAVE, save_x, buttons, 112, 40);
     let (outer_w, outer_h) = outer_size(CLIENT_W, height);
     let _ = SetWindowPos(
         hwnd,
@@ -1148,7 +944,7 @@ unsafe fn sync_category_rows(hwnd: HWND) {
         outer_h,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    refresh_glass(hwnd);
+    refresh_window(hwnd);
 }
 
 /// 读勾选 → 落盘 config.json → 通知主窗口重载
@@ -1241,16 +1037,8 @@ unsafe fn fill_round(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
     let _ = DeleteObject(brush.into());
 }
 
-unsafe fn glass_rim(dc: HDC, rect: RECT, radius: i32, bright: bool, specular: bool) {
-    let pen = CreatePen(
-        PS_SOLID,
-        1,
-        if bright {
-            COLORREF(0x00f2f8e4)
-        } else {
-            GLASS_RIM
-        },
-    );
+unsafe fn stroke_round(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
+    let pen = CreatePen(PS_SOLID, 1, color);
     let old_pen = SelectObject(dc, pen.into());
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     let _ = RoundRect(
@@ -1262,29 +1050,18 @@ unsafe fn glass_rim(dc: HDC, rect: RECT, radius: i32, bright: bool, specular: bo
         radius,
         radius,
     );
-    if specular && rect.right - rect.left > 28 {
-        let spec = CreatePen(PS_SOLID, 1, GLASS_SPEC);
-        SelectObject(dc, spec.into());
-        let inset = (radius / 3).max(10);
-        let y = rect.top + 2;
-        let _ = MoveToEx(dc, rect.left + inset, y, None);
-        let _ = LineTo(dc, rect.right - inset, y);
-        SelectObject(dc, old_pen);
-        let _ = DeleteObject(spec.into());
-    } else {
-        SelectObject(dc, old_pen);
-    }
+    SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
     let _ = DeleteObject(pen.into());
 }
 
 unsafe fn paint_combo_item(item: &DRAWITEMSTRUCT) {
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-    let brush = CreateSolidBrush(if selected { ACCENT } else { FIELD });
+    let brush = CreateSolidBrush(if selected { SELECT } else { FIELD });
     FillRect(item.hDC, &item.rcItem, brush);
     let _ = DeleteObject(brush.into());
     SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, if selected { ACCENT_INK } else { FOREGROUND });
+    SetTextColor(item.hDC, FOREGROUND);
     let old_font = SelectObject(item.hDC, HGDIOBJ(UI_FONT.load(Ordering::SeqCst) as *mut _));
     let mut text = [0u16; 128];
     let count = SendMessageW(
@@ -1308,27 +1085,16 @@ unsafe fn paint_combo_item(item: &DRAWITEMSTRUCT) {
 }
 
 unsafe fn paint_owner_button(item: &DRAWITEMSTRUCT) {
-    blit_glass(
-        item.hDC,
-        item.hwndItem,
-        item.rcItem.right,
-        item.rcItem.bottom,
-    );
     let id = item.CtlID as i32;
     let on = is_on(item.hwndItem);
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
     let r = item.rcItem;
     if matches!(id, ID_SWITCH | ID_AUTOCLOSE | ID_AUTOSTART) {
-        if on {
-            fill_round(item.hDC, r, ACCENT, r.bottom - r.top);
-        } else if !glass_on() {
-            fill_round(item.hDC, r, PILL, r.bottom - r.top);
-        }
-        glass_rim(item.hDC, r, r.bottom - r.top, on, false);
-        let pad = 3;
-        let d = (r.bottom - r.top - pad * 2).max(8);
+        fill_round(item.hDC, r, if on { ACCENT } else { PILL }, r.bottom - r.top);
+        let d = 22.min(r.bottom - r.top - 4).max(8);
+        let pad = ((r.bottom - r.top) - d) / 2;
         let knob_x = if on { r.right - pad - d } else { r.left + pad };
-        let knob = CreateSolidBrush(COLORREF(0x00fff8f2));
+        let knob = CreateSolidBrush(COLORREF(0x00FFFFFF));
         let old_brush = SelectObject(item.hDC, knob.into());
         let old_pen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
         let _ = Ellipse(
@@ -1338,41 +1104,32 @@ unsafe fn paint_owner_button(item: &DRAWITEMSTRUCT) {
             knob_x + d,
             r.top + pad + d,
         );
-        let bead = CreateSolidBrush(COLORREF(0x00ffffff));
-        SelectObject(item.hDC, bead.into());
-        let bead_d = (d / 3).max(4);
-        let _ = Ellipse(
-            item.hDC,
-            knob_x + d / 5,
-            r.top + pad + d / 7,
-            knob_x + d / 5 + bead_d,
-            r.top + pad + d / 7 + bead_d,
-        );
         SelectObject(item.hDC, old_brush);
         SelectObject(item.hDC, old_pen);
         let _ = DeleteObject(knob.into());
-        let _ = DeleteObject(bead.into());
         return;
     }
-    let selected = id == ID_SAVE || (is_segment(id) && on);
+    let segment = is_segment(id);
     let radius = r.bottom - r.top;
-    if selected {
-        fill_round(
-            item.hDC,
-            r,
-            if pressed {
-                COLORREF(0x00548A4C)
-            } else {
-                ACCENT
-            },
-            radius,
-        );
-    } else if pressed || !glass_on() {
-        fill_round(item.hDC, r, PILL, radius);
+    let (fill, ink, border) = if id == ID_SAVE {
+        (
+            if pressed { ACCENT_PRESSED } else { ACCENT },
+            ACCENT_INK,
+            None,
+        )
+    } else if segment && on {
+        (CARD, FOREGROUND, Some(ACCENT))
+    } else if segment {
+        (PILL, SECONDARY, None)
+    } else {
+        (CARD, FOREGROUND, Some(CARD_LINE))
+    };
+    fill_round(item.hDC, r, fill, radius);
+    if let Some(color) = border {
+        stroke_round(item.hDC, r, color, radius);
     }
-    glass_rim(item.hDC, r, radius, selected, true);
     SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, if selected { ACCENT_INK } else { FOREGROUND });
+    SetTextColor(item.hDC, ink);
     let old_font = SelectObject(item.hDC, HGDIOBJ(UI_FONT.load(Ordering::SeqCst) as *mut _));
     let mut text = [0u16; 128];
     let count = GetWindowTextW(item.hwndItem, &mut text);
@@ -1395,7 +1152,19 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
-            blit_glass(dc, hwnd, rect.right, rect.bottom);
+            let page = CreateSolidBrush(BACKGROUND);
+            FillRect(dc, &rect, page);
+            let _ = DeleteObject(page.into());
+            if rect.right > 32 && rect.bottom > 80 {
+                let card = RECT {
+                    left: 16,
+                    top: 52,
+                    right: rect.right - 16,
+                    bottom: rect.bottom - 16,
+                };
+                fill_round(dc, card, CARD, 48);
+                stroke_round(dc, card, CARD_LINE, 48);
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -1404,7 +1173,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
         WM_MEASUREITEM => {
             let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
             if item.CtlType == ODT_COMBOBOX {
-                item.itemHeight = 28;
+                item.itemHeight = 32;
             }
             LRESULT(1)
         }
@@ -1439,7 +1208,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             SetTextColor(
                 dc,
                 if label.starts_with("使用系统") {
-                    COLORREF(0x00c6b096)
+                    SECONDARY
                 } else {
                     FOREGROUND
                 },
@@ -1491,7 +1260,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
-            refresh_glass(hwnd);
+            refresh_window(hwnd);
             LRESULT(0)
         }
         WM_NCHITTEST => {
@@ -1499,7 +1268,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = POINT { x, y };
             let _ = ScreenToClient(hwnd, &mut pt);
-            if pt.y >= 0 && pt.y < 52 && pt.x < CLIENT_W - 56 {
+            if pt.y >= 0 && pt.y < 56 && pt.x < CLIENT_W - 56 {
                 LRESULT(HTCAPTION as isize)
             } else {
                 DefWindowProcW(hwnd, msg, w, l)
@@ -1507,11 +1276,6 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
         }
         WM_DESTROY => {
             SETTINGS_HWND.store(0, Ordering::SeqCst);
-            let previous = GLASS_BMP.swap(0, Ordering::SeqCst);
-            if previous != 0 {
-                let _ = DeleteObject(HGDIOBJ(previous as *mut _));
-            }
-            GLASS.store(false, Ordering::SeqCst);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),

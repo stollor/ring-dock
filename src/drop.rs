@@ -203,6 +203,7 @@ pub fn add_items(cfg: &mut crate::config::Config, qi: usize, paths: &[String]) -
             target,
             args,
             workdir,
+            ..Default::default()
         };
         if let Some(q) = cfg.quadrants.get_mut(qi) {
             if !q.items.iter().any(|existing| {
